@@ -1,61 +1,62 @@
-import os
-import scipy.io as sio
-import numpy as np
+from pathlib import Path
+from scipy.io import loadmat
 
-# مسیر پوشه داده‌های SimTB نسبت به این اسکریپت
-DATA_DIR = os.path.join("..", "data_SimTB")
+# Project root: one level up from inspect_data
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+DATA_DIR = PROJECT_ROOT / "data_SimTB"
 
-def inspect_mat_file():
-    if not os.path.exists(DATA_DIR):
-        print(f"Error: Directory '{DATA_DIR}' does not exist!")
+# Subject data file to inspect
+SAMPLE_FILE = "sim_subject_001_DATA.mat"
+
+
+def main():
+    if not DATA_DIR.exists():
+        print(f"Data folder not found: {DATA_DIR}")
         return
 
-    # لیست کردن تمام فایل‌های .mat
-    mat_files = sorted([f for f in os.listdir(DATA_DIR) if f.endswith('.mat')])
-    
-    if not mat_files:
-        print(f"No .mat files found in '{DATA_DIR}'.")
-        print("Existing files in folder:", os.listdir(DATA_DIR)[:10])
-        return
-
+    mat_files = sorted(DATA_DIR.glob("*.mat"))
+    print(f"Data folder: {DATA_DIR}")
     print(f"Found {len(mat_files)} .mat files.")
-    print("First 5 files:", mat_files[:5])
+
+    sample_path = DATA_DIR / SAMPLE_FILE
+    if not sample_path.exists():
+        print(f"\nSample file not found: {sample_path}")
+        print("\nFirst .mat files available:")
+        for path in mat_files[:10]:
+            print(f"  {path.name}")
+        return
+
+    print("\n" + "=" * 60)
+    print(f"Inspecting: {sample_path.name}")
     print("=" * 60)
 
-    # بررسی اولین فایل سابجکت
-    sample_file = mat_files[0]
-    file_path = os.path.join(DATA_DIR, sample_file)
-    print(f"--> Inspecting: {sample_file}\n")
-
     try:
-        mat_data = sio.loadmat(file_path)
-        print("Keys and Shapes in .mat:")
-        print("-" * 60)
-        for key, val in mat_data.items():
-            if key.startswith('__'):
-                continue
-            if isinstance(val, np.ndarray):
-                print(f"Key: {key:<20} | Shape: {str(val.shape):<18} | Dtype: {val.dtype}")
-                # اگر آرایه ۱ بعدی یا تک مقداری بود، مقدارش را هم نشان بده
-                if val.size <= 5:
-                    print(f"     Values: {val.flatten()}")
-            elif isinstance(val, dict):
-                print(f"Key: {key:<20} | Type: dict with keys: {list(val.keys())}")
-            else:
-                print(f"Key: {key:<20} | Type: {type(val)}")
-        print("-" * 60)
+        mat_data = loadmat(sample_path, squeeze_me=False, struct_as_record=False)
+    except Exception as error:
+        print(f"Could not read the file: {error}")
+        return
 
-    except Exception as e:
-        print(f"Failed to read with scipy.io: {e}")
-        print("Trying with h5py (in case file is MATLAB v7.3)...")
-        try:
-            import h5py
-            with h5py.File(file_path, 'r') as f:
-                print("Keys in HDF5 file:")
-                for k in f.keys():
-                    print(f"Key: {k} | Shape: {f[k].shape}")
-        except Exception as e2:
-            print(f"Failed with h5py as well: {e2}")
+    # Exclude internal MATLAB metadata keys (e.g., __header__, __version__)
+    data_keys = [key for key in mat_data if not key.startswith("__")]
+
+    if not data_keys:
+        print("No data variables found in this .mat file.")
+        return
+
+    print("\nKeys and shapes:")
+    for key in data_keys:
+        value = mat_data[key]
+        print(f"  Key: {key}")
+        print(f"    Shape: {getattr(value, 'shape', 'N/A')}")
+        print(f"    Dtype: {getattr(value, 'dtype', type(value).__name__)}")
+
+        # Print fields if the variable is a MATLAB struct
+        fields = getattr(value, "_fieldnames", None)
+        if fields:
+            print(f"    Fields: {fields}")
+
+    print("\nInspection complete.")
+
 
 if __name__ == "__main__":
-    inspect_mat_file()
+    main()
