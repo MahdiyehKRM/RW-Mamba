@@ -1,0 +1,15 @@
+data/
+__pycache__/
+*.pyc
+*.mat
+*.fig
+*.jpg
+*.png
+*.rar
+*.zip
+*.pth
+*.pt
+*.npy
+*.npz
+.idea/
+.vscode/
