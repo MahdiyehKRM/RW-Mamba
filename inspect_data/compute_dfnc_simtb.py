@@ -1,306 +1,169 @@
 import os
 import glob
 import numpy as np
-from scipy.io import loadmat, savemat
+import scipy.io as sio
 
-
-# Project paths
-BASE_DIR = r"C:\RW-Mamba"
-DATA_DIR = os.path.join(BASE_DIR, "data_SimTB")
+# -------------------------------------------------------------------------
+# Configuration and Path Definitions
+# -------------------------------------------------------------------------
+DATA_DIR = r"C:\RW-Mamba\data_SimTB"
 OUTPUT_DIR = os.path.join(DATA_DIR, "dfnc_simtb")
+COMBINED_OUTPUT_PATH = os.path.join(OUTPUT_DIR, "dfnc_simtb_all_subjects.npy")
 
-# dFNC parameters
+# Sliding-window parameters
 WINDOW_SIZE = 30
 STRIDE = 1
+EXPECTED_NUM_COMPONENTS = 30
+EXPECTED_TIMEPOINTS = 150
+EXPECTED_WINDOWS = (EXPECTED_TIMEPOINTS - WINDOW_SIZE) // STRIDE + 1  # 121 windows
 
 
-def compute_window_correlation(window_data, subject_name, window_index):
+def compute_sliding_window_dfnc(tc_matrix, window_size=30, stride=1):
     """
-    Compute a Pearson correlation matrix for one time window.
+    Computes dynamic Functional Network Connectivity (dFNC) matrices
+    using sliding-window Pearson correlation.
 
-    Input shape:
-        window_data = (time_points, components)
+    Parameters:
+        tc_matrix: np.ndarray of shape (T, N) -> (150, 30)
+        window_size: int, duration of each temporal window (default: 30)
+        stride: int, step size between windows (default: 1)
 
-    Output shape:
-        correlation_matrix = (components, components)
+    Returns:
+        dfnc: np.ndarray of shape (N, N, num_windows) -> (30, 30, 121)
     """
+    num_timepoints, num_components = tc_matrix.shape
+    num_windows = (num_timepoints - window_size) // stride + 1
 
-    if window_data.ndim != 2:
-        raise ValueError(
-            f"{subject_name}, window {window_index}: "
-            f"Expected a 2D window, got shape {window_data.shape}."
-        )
+    dfnc_matrix = np.zeros((num_components, num_components, num_windows), dtype=np.float32)
 
-    time_points, n_components = window_data.shape
+    for w_idx in range(num_windows):
+        start_t = w_idx * stride
+        end_t = start_t + window_size
 
-    if time_points < 2:
-        raise ValueError(
-            f"{subject_name}, window {window_index}: "
-            "At least two time points are required."
-        )
+        # Extract time-series segment for current window: shape (window_size, num_components)
+        window_data = tc_matrix[start_t:end_t, :]
 
-    if not np.all(np.isfinite(window_data)):
-        raise ValueError(
-            f"{subject_name}, window {window_index}: "
-            "The window contains NaN or Inf values."
-        )
+        # Verify that no component is constant within the window (standard deviation must be > 0)
+        stds = np.std(window_data, axis=0)
+        if np.any(stds == 0.0):
+            zero_std_idx = np.where(stds == 0.0)[0]
+            raise ValueError(
+                f"Window {w_idx} (timepoints {start_t}:{end_t}) contains zero standard deviation "
+                f"in components: {zero_std_idx.tolist()}."
+            )
 
-    # Standard deviation of every component across time
-    component_std = np.std(window_data, axis=0)
+        # Pearson correlation: rowvar=False treats columns (components) as variables
+        corr = np.corrcoef(window_data, rowvar=False)
 
-    # Pearson correlation is undefined for a constant signal
-    constant_components = np.where(component_std <= 1e-12)[0]
+        # Validate finite correlation output (no NaN or Inf values allowed)
+        if not np.all(np.isfinite(corr)):
+            raise ValueError(
+                f"Computed correlation in window {w_idx} (timepoints {start_t}:{end_t}) "
+                "contains NaN or Inf values."
+            )
 
-    if len(constant_components) > 0:
-        raise ValueError(
-            f"{subject_name}, window {window_index}: "
-            f"Constant component(s) found: {constant_components.tolist()}. "
-            f"Component standard deviations: {component_std[constant_components]}"
-        )
+        dfnc_matrix[:, :, w_idx] = corr.astype(np.float32)
 
-    # Each column is one component and each row is one time point
-    correlation_matrix = np.corrcoef(window_data, rowvar=False)
-
-    if correlation_matrix.shape != (n_components, n_components):
-        raise ValueError(
-            f"{subject_name}, window {window_index}: "
-            f"Unexpected correlation shape {correlation_matrix.shape}."
-        )
-
-    if not np.all(np.isfinite(correlation_matrix)):
-        raise ValueError(
-            f"{subject_name}, window {window_index}: "
-            "Correlation matrix contains NaN or Inf values."
-        )
-
-    # Enforce the mathematical diagonal of a correlation matrix
-    np.fill_diagonal(correlation_matrix, 1.0)
-
-    # Numerical cleanup for symmetry
-    correlation_matrix = (correlation_matrix + correlation_matrix.T) / 2.0
-
-    if np.min(correlation_matrix) < -1.000001:
-        raise ValueError(
-            f"{subject_name}, window {window_index}: "
-            "Correlation value is smaller than -1."
-        )
-
-    if np.max(correlation_matrix) > 1.000001:
-        raise ValueError(
-            f"{subject_name}, window {window_index}: "
-            "Correlation value is larger than 1."
-        )
-
-    return correlation_matrix
+    return dfnc_matrix
 
 
-def compute_subject_dfnc(sim_file_path):
+def diagnose_tc_signal(subject_name, tc_matrix):
     """
-    Compute dFNC for one subject.
-
-    Expected TC shape:
-        (150, 30) = (time points, components)
-
-    Output shape:
-        (30, 30, number_of_windows)
+    Performs detailed diagnostic reporting on TC time series if invalid values exist.
     """
+    nan_mask = np.isnan(tc_matrix)
+    inf_mask = np.isinf(tc_matrix)
+    nan_count = int(np.sum(nan_mask))
+    inf_count = int(np.sum(inf_mask))
+    total_elements = tc_matrix.size
+    finite_count = int(np.sum(np.isfinite(tc_matrix)))
 
-    subject_name = os.path.basename(sim_file_path).replace("_SIM.mat", "")
+    # Identify which components (columns) have NaN or Inf
+    nan_cols = np.where(nan_mask.any(axis=0))[0].tolist()
+    inf_cols = np.where(inf_mask.any(axis=0))[0].tolist()
 
-    mat_data = loadmat(sim_file_path)
-
-    if "TC" not in mat_data:
-        raise KeyError(
-            f"{subject_name}: Variable 'TC' was not found in the MAT file."
-        )
-
-    tc = np.asarray(mat_data["TC"], dtype=np.float64)
-
-    if tc.ndim != 2:
-        raise ValueError(
-            f"{subject_name}: TC must be 2D, but its shape is {tc.shape}."
-        )
-
-    n_time_points, n_components = tc.shape
-
-    if n_time_points < WINDOW_SIZE:
-        raise ValueError(
-            f"{subject_name}: TC has only {n_time_points} time points, "
-            f"but WINDOW_SIZE is {WINDOW_SIZE}."
-        )
-
-    if n_components != 30:
-        print(
-            f"[WARNING] {subject_name}: "
-            f"Expected 30 components, but TC has {n_components}."
-        )
-
-    if not np.all(np.isfinite(tc)):
-        raise ValueError(
-            f"{subject_name}: TC contains NaN or Inf values."
-        )
-
-    # Print basic diagnostics for every subject
-    tc_std = np.std(tc, axis=0)
-
-    print(
-        f"{subject_name}: "
-        f"TC shape={tc.shape}, "
-        f"TC min={np.min(tc):.6f}, "
-        f"TC max={np.max(tc):.6f}, "
-        f"TC std min={np.min(tc_std):.6e}, "
-        f"TC std max={np.max(tc_std):.6e}"
-    )
-
-    # Number of sliding windows
-    n_windows = ((n_time_points - WINDOW_SIZE) // STRIDE) + 1
-
-    dfnc = np.empty(
-        (n_components, n_components, n_windows),
-        dtype=np.float32
-    )
-
-    for window_index, start in enumerate(
-        range(0, n_time_points - WINDOW_SIZE + 1, STRIDE)
-    ):
-        end = start + WINDOW_SIZE
-
-        # Shape: (WINDOW_SIZE, n_components)
-        window_data = tc[start:end, :]
-
-        correlation_matrix = compute_window_correlation(
-            window_data=window_data,
-            subject_name=subject_name,
-            window_index=window_index
-        )
-
-        dfnc[:, :, window_index] = correlation_matrix.astype(np.float32)
-
-    # Final validation for this subject
-    if not np.all(np.isfinite(dfnc)):
-        raise ValueError(
-            f"{subject_name}: Final dFNC contains NaN or Inf values."
-        )
-
-    diagonal_values = np.diagonal(dfnc, axis1=0, axis2=1)
-
-    if not np.allclose(diagonal_values, 1.0, atol=1e-5):
-        raise ValueError(
-            f"{subject_name}: Some diagonal values are not equal to 1."
-        )
-
-    if np.allclose(dfnc, 0.0):
-        raise ValueError(
-            f"{subject_name}: dFNC is entirely zero. "
-            "The result will not be saved."
-        )
-
-    return dfnc
+    print("\n" + "=" * 70)
+    print(f" [DIAGNOSTIC REPORT] Invalid Values Detected in {subject_name}")
+    print("=" * 70)
+    print(f"  - Shape of TC matrix    : {tc_matrix.shape}")
+    print(f"  - Total elements        : {total_elements}")
+    print(f"  - Total NaN count       : {nan_count} ({nan_count / total_elements * 100:.2f}%)")
+    print(f"  - Total Inf count       : {inf_count} ({inf_count / total_elements * 100:.2f}%)")
+    print(f"  - Finite values count   : {finite_count} ({finite_count / total_elements * 100:.2f}%)")
+    print(f"  - Components with NaN   : {nan_cols}")
+    print(f"  - Components with Inf   : {inf_cols}")
+    print("=" * 70 + "\n")
 
 
 def main():
-    os.makedirs(OUTPUT_DIR, exist_ok=True)
-
-    sim_files = sorted(
-        glob.glob(os.path.join(DATA_DIR, "*_SIM.mat"))
-    )
-
-    if len(sim_files) == 0:
-        raise FileNotFoundError(
-            f"No *_SIM.mat files were found in:\n{DATA_DIR}"
-        )
-
     print("=" * 70)
-    print("RECOMPUTING dFNC DATASET")
+    print("RECOMPUTING dFNC DATASET FROM SimTB SIM FILES")
     print("=" * 70)
     print(f"Data directory      : {DATA_DIR}")
     print(f"Output directory    : {OUTPUT_DIR}")
-    print(f"Number of subjects  : {len(sim_files)}")
     print(f"Window size         : {WINDOW_SIZE}")
     print(f"Stride              : {STRIDE}")
     print("=" * 70)
 
-    all_subject_dfnc = []
+    # Ensure output directory exists
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
 
-    # Compute all subjects before writing the combined file
-    # This prevents saving a partially valid dataset if an error occurs.
-    for subject_index, sim_file_path in enumerate(sim_files, start=1):
-        subject_name = os.path.basename(sim_file_path).replace(
-            "_SIM.mat", ""
-        )
+    # Find all subject SIM .mat files
+    sim_files = sorted(glob.glob(os.path.join(DATA_DIR, "sim_subject_*_SIM.mat")))
+    num_subjects = len(sim_files)
 
-        print(
-            f"\n[{subject_index}/{len(sim_files)}] "
-            f"Processing {subject_name}"
-        )
+    if num_subjects == 0:
+        raise FileNotFoundError(f"No SIM files matching 'sim_subject_*_SIM.mat' found in {DATA_DIR}")
 
-        dfnc = compute_subject_dfnc(sim_file_path)
+    print(f"Found {num_subjects} subject SIM files to process.\n")
 
-        print(f"  dFNC shape: {dfnc.shape}")
-        print(f"  Min value: {np.min(dfnc):.6f}")
-        print(f"  Max value: {np.max(dfnc):.6f}")
-        print(f"  Mean value: {np.mean(dfnc):.6f}")
-        print(f"  Std value: {np.std(dfnc):.6f}")
+    all_subjects_dfnc = []
 
-        # Save individual MAT file in the existing output directory
-        individual_output_path = os.path.join(
-            OUTPUT_DIR,
-            f"{subject_name}_dFNC.mat"
-        )
+    for idx, sim_file_path in enumerate(sim_files, start=1):
+        file_name = os.path.basename(sim_file_path)
+        subject_name = file_name.replace("_SIM.mat", "")
 
-        savemat(
-            individual_output_path,
-            {
-                "dfnc": dfnc,
-                "window_size": WINDOW_SIZE,
-                "stride": STRIDE
-            }
-        )
+        print(f"[{idx}/{num_subjects}] Processing: {subject_name} ...", end=" ", flush=True)
 
-        all_subject_dfnc.append(dfnc)
+        # Load MATLAB .mat file
+        mat_data = sio.loadmat(sim_file_path)
 
-    # Stack subjects into:
-    # (subjects, components, components, windows)
-    combined_dfnc = np.stack(all_subject_dfnc, axis=0)
+        if "TC" not in mat_data:
+            raise KeyError(f"Variable 'TC' not found in file: {file_name}")
 
-    combined_output_path = os.path.join(
-        OUTPUT_DIR,
-        "dfnc_simtb_all_subjects.npy"
-    )
+        tc = mat_data["TC"]
 
-    np.save(combined_output_path, combined_dfnc)
+        # Validate matrix shape
+        expected_shape = (EXPECTED_TIMEPOINTS, EXPECTED_NUM_COMPONENTS)
+        if tc.shape != expected_shape:
+            raise ValueError(
+                f"{subject_name}: Unexpected TC shape {tc.shape}. Expected {expected_shape}."
+            )
 
-    # Final validation of the complete dataset
+        # Check for NaN or Inf in raw TC time series
+        if not np.all(np.isfinite(tc)):
+            diagnose_tc_signal(subject_name, tc)
+            raise ValueError(f"{subject_name}: TC contains NaN or Inf values. Process halted.")
+
+        # Compute dFNC using sliding window
+        subject_dfnc = compute_sliding_window_dfnc(tc, window_size=WINDOW_SIZE, stride=STRIDE)
+
+        # Save individual subject dFNC (.npy)
+        subject_output_path = os.path.join(OUTPUT_DIR, f"{subject_name}_dfnc.npy")
+        np.save(subject_output_path, subject_dfnc)
+
+        all_subjects_dfnc.append(subject_dfnc)
+        print(f"Done (shape: {subject_dfnc.shape})")
+
+    # Stack all subjects into a combined array: (num_subjects, N, N, num_windows)
+    combined_array = np.stack(all_subjects_dfnc, axis=0)
+    np.save(COMBINED_OUTPUT_PATH, combined_array)
+
     print("\n" + "=" * 70)
-    print("FINAL DATASET VALIDATION")
+    print("dFNC COMPUTATION COMPLETED SUCCESSFULLY")
     print("=" * 70)
-
-    print(f"Combined shape       : {combined_dfnc.shape}")
-    print(f"Combined dtype       : {combined_dfnc.dtype}")
-    print(f"Min value            : {np.min(combined_dfnc):.6f}")
-    print(f"Max value            : {np.max(combined_dfnc):.6f}")
-    print(f"Mean value           : {np.mean(combined_dfnc):.6f}")
-    print(f"Standard deviation   : {np.std(combined_dfnc):.6f}")
-    print(f"NaN count            : {np.isnan(combined_dfnc).sum()}")
-    print(f"Inf count            : {np.isinf(combined_dfnc).sum()}")
-
-    sample_matrix = combined_dfnc[0, :, :, 0]
-
-    print(
-        f"Sample diagonal min  : {np.min(np.diag(sample_matrix)):.6f}"
-    )
-    print(
-        f"Sample diagonal max  : {np.max(np.diag(sample_matrix)):.6f}"
-    )
-    print(
-        f"Sample symmetric     : "
-        f"{np.allclose(sample_matrix, sample_matrix.T, atol=1e-5)}"
-    )
-
-    print("\nSaved combined file:")
-    print(combined_output_path)
-
-    print("\nAll dFNC files were recomputed successfully.")
+    print(f"Combined dFNC array shape: {combined_array.shape}")
+    print(f"Saved to                 : {COMBINED_OUTPUT_PATH}")
     print("=" * 70)
 
 
