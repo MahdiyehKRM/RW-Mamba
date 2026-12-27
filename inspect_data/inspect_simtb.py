@@ -5,8 +5,8 @@ from scipy.io import loadmat
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = PROJECT_ROOT / "data_SimTB"
 
-# Subject data file to inspect
-SAMPLE_FILE = "sim_subject_001_DATA.mat"
+# Subject simulation metadata and component timecourses file to inspect
+SAMPLE_FILE = "sim_subject_001_SIM.mat"
 
 
 def main():
