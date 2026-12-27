@@ -2,7 +2,7 @@
 
 **RW-Mamba: Random-Walk-Guided Token Ordering in Spatio-Temporal Mamba for fMRI Connectome Analysis**
 
-RW-Mamba extends the FST-Mamba framework for dynamic functional connectivity (dFC) analysis. By leveraging topology-aware Random Walk strategies, it dynamically reorders brain network tokens to preserve spatial connectome geometry and capture long-range temporal dependencies with linear complexity.
+RW-Mamba extends the FST-Mamba framework for dynamic functional connectivity (dFNC) analysis. By leveraging topology-aware Random Walk strategies, it dynamically reorders brain network tokens to preserve spatial connectome geometry and capture long-range temporal dependencies with linear complexity.
 
 ### Features
 - **Topology-Aware Tokenization:** Graph-driven Random Walk ordering for fMRI connectomes.
